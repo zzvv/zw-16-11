@@ -15,6 +15,7 @@ const routes = [
       { path: 'inbound', component: () => import('../views/Inbound.vue') },
       { path: 'outbound', component: () => import('../views/Outbound.vue') },
       { path: 'picking', component: () => import('../views/Picking.vue') },
+      { path: 'exception', component: () => import('../views/Exception.vue') },
       { path: 'users', component: () => import('../views/Users.vue') },
     ]
   }

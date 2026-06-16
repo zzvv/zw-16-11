@@ -89,11 +89,23 @@ const currentWave = ref(null)
 const pickMap = ref({})
 
 function statusLabel(s) {
-  const map = { pending: '待拣货', picking: '拣货中', completed: '已完成', cancelled: '已取消' }
+  const map = {
+    pending: '待拣货',
+    picking: '拣货中',
+    completed: '已完成',
+    partial_completed: '部分完成',
+    cancelled: '已取消'
+  }
   return map[s] || s
 }
 function statusType(s) {
-  const map = { pending: 'warning', picking: 'primary', completed: 'success', cancelled: 'info' }
+  const map = {
+    pending: 'warning',
+    picking: 'primary',
+    completed: 'success',
+    partial_completed: 'danger',
+    cancelled: 'info'
+  }
   return map[s] || ''
 }
 
@@ -131,8 +143,12 @@ async function openPick(row) {
 
 async function doPick() {
   const items = Object.entries(pickMap.value).map(([id, qty]) => ({ item_id: parseInt(id), picked_qty: qty }))
-  await request.post(`/picking/${currentWave.value.id}/pick`, items)
-  ElMessage.success('拣货确认完成')
+  const res = await request.post(`/picking/${currentWave.value.id}/pick`, items)
+  if (res.has_shortage) {
+    ElMessage.warning('拣货确认完成，存在缺货明细，请前往异常处理台处理')
+  } else {
+    ElMessage.success('拣货确认完成')
+  }
   pickDialog.value = false
   load()
 }

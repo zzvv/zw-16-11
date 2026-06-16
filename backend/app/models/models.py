@@ -34,6 +34,7 @@ class PickStatus(str, enum.Enum):
     PENDING = "pending"
     PICKING = "picking"
     COMPLETED = "completed"
+    PARTIAL_COMPLETED = "partial_completed"
     CANCELLED = "cancelled"
 
 class User(Base):
@@ -183,6 +184,17 @@ class PickWaveItem(Base):
     outbound_item = relationship("OutboundItem")
     sku = relationship("SKU")
     location = relationship("WarehouseArea")
+    allocations = relationship("PickWaveItemAllocation", back_populates="wave_item")
+
+class PickWaveItemAllocation(Base):
+    __tablename__ = "pick_wave_item_allocations"
+    id = Column(Integer, primary_key=True, index=True)
+    wave_item_id = Column(Integer, ForeignKey("pick_wave_items.id"), nullable=False)
+    outbound_item_id = Column(Integer, ForeignKey("outbound_items.id"), nullable=False)
+    allocated_qty = Column(Integer, default=0)
+    picked_qty = Column(Integer, default=0)
+    wave_item = relationship("PickWaveItem", back_populates="allocations")
+    outbound_item = relationship("OutboundItem")
 
 class InventoryCheck(Base):
     __tablename__ = "inventory_checks"

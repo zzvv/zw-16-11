@@ -3,6 +3,8 @@
     <el-row justify="space-between" class="mb-4">
       <el-select v-model="filter.status" placeholder="状态" clearable style="width: 140px" @change="load">
         <el-option label="待出库" value="pending" />
+        <el-option label="部分拣货" value="partial_picked" />
+        <el-option label="已拣货" value="picked" />
         <el-option label="已发货" value="completed" />
       </el-select>
       <el-button type="primary" @click="dialogVisible = true" :icon="Plus">新建出库单</el-button>
@@ -17,12 +19,12 @@
       <el-table-column prop="total_qty" label="数量" width="80" />
       <el-table-column prop="status" label="状态" width="100">
         <template #default="{ row }">
-          <el-tag :type="row.status === 'completed' ? 'success' : 'warning'">{{ row.status === 'completed' ? '已发货' : '待出库' }}</el-tag>
+          <el-tag :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="操作" width="120">
         <template #default="{ row }">
-          <el-button v-if="row.status === 'pending'" type="primary" size="small" @click="ship(row)">发货</el-button>
+          <el-button v-if="row.status === 'picked' || row.status === 'partial_picked'" type="success" size="small" @click="ship(row)">发货</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -73,6 +75,26 @@ const form = ref({ order_type: 'sales', customer: '', remark: '', items: [{ sku_
 function typeLabel(t) {
   const map = { sales: '销售出库', return_out: '退货出库', transfer_out: '调拨出库', scrap: '报废出库' }
   return map[t] || t
+}
+
+function statusLabel(s) {
+  const map = {
+    pending: '待出库',
+    partial_picked: '部分拣货',
+    picked: '已拣货',
+    completed: '已发货'
+  }
+  return map[s] || s
+}
+
+function statusType(s) {
+  const map = {
+    pending: 'warning',
+    partial_picked: 'danger',
+    picked: 'primary',
+    completed: 'success'
+  }
+  return map[s] || ''
 }
 
 async function load() {

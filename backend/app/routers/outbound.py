@@ -41,8 +41,7 @@ def create_outbound(data: OutboundOrderCreate, db: Session = Depends(get_db), cu
         total_qty=sum(item.expected_qty for item in data.items),
     )
     db.add(order)
-    db.commit()
-    db.refresh(order)
+    db.flush()
 
     for item_data in data.items:
         # Allocate inventory (FIFO by expiry)
@@ -60,12 +59,26 @@ def create_outbound(data: OutboundOrderCreate, db: Session = Depends(get_db), cu
             inv.locked_qty += alloc
             remaining -= alloc
 
-        item = OutboundItem(
-            outbound_id=order.id,
-            sku_id=item_data.sku_id,
-            expected_qty=item_data.expected_qty,
-        )
-        db.add(item)
+            # 每个库位/批次创建一个出库单明细
+            item = OutboundItem(
+                outbound_id=order.id,
+                sku_id=item_data.sku_id,
+                location_id=inv.location_id,
+                batch_no=inv.batch_no,
+                expected_qty=alloc,
+            )
+            db.add(item)
+
+        # 如果库存不足，剩下的也创建明细，但没有库位（标记为待分配）
+        if remaining > 0:
+            item = OutboundItem(
+                outbound_id=order.id,
+                sku_id=item_data.sku_id,
+                expected_qty=remaining,
+            )
+            db.add(item)
+            order.total_qty = sum(item.expected_qty for item in data.items)
+
     db.commit()
     db.refresh(order)
     return order
@@ -84,7 +97,21 @@ def ship_outbound(order_id: int, db: Session = Depends(get_db), current_user=Dep
         raise HTTPException(status_code=404, detail="出库单不存在")
     if order.status == "completed":
         raise HTTPException(status_code=400, detail="出库单已完成")
+    if order.status == "pending":
+        raise HTTPException(status_code=400, detail="出库单尚未拣货，请先拣货")
 
+    # 如果是已拣货状态（通过波次拣货），则只更新状态，不重复扣减库存
+    # 库存已经在拣货确认时扣减过了
+    if order.status in ["picked", "partial_picked"]:
+        for item in order.items:
+            if item.actual_qty > 0:
+                item.status = "shipped"
+        order.status = "completed"
+        order.completed_at = datetime.now()
+        db.commit()
+        return {"message": "出库完成"}
+
+    # 对于未经过波次拣货直接出库的情况（理论上不会走到这里，保留兼容）
     for item in order.items:
         # Find locked inventory and deduct
         invs = db.query(Inventory).filter(

@@ -245,6 +245,7 @@ class PickWaveItemOut(BaseModel):
     status: str
     sku: Optional[SKUOut] = None
     location: Optional[WarehouseAreaOut] = None
+    allocations: List[dict] = []
 
     class Config:
         from_attributes = True
@@ -333,3 +334,31 @@ class DashboardOut(BaseModel):
     zone_occupancy: List[ZoneOccupancy]
     expiry_warning: List[InventoryOut]
     low_stock: List[InventoryOut]
+
+# Exception Handling
+class ShortageItemOut(BaseModel):
+    wave_item_id: int
+    wave_no: str
+    outbound_order_no: str
+    outbound_item_id: int
+    sku_id: int
+    sku_name: str
+    sku_code: str
+    location_id: int
+    location_name: str
+    batch_no: Optional[str] = None
+    expected_qty: int
+    picked_qty: int
+    shortage_qty: int
+
+class ReplenishWaveCreate(BaseModel):
+    wave_item_ids: List[int]
+    picker_id: Optional[int] = None
+
+class TransferAllocCreate(BaseModel):
+    outbound_item_id: int
+    from_location_id: int
+    to_location_id: int
+    sku_id: int
+    qty: int
+    batch_no: Optional[str] = None

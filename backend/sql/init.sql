@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS pick_waves (
     total_orders INT DEFAULT 0,
     total_skus INT DEFAULT 0,
     total_qty INT DEFAULT 0,
-    status ENUM('pending','picking','completed','cancelled') DEFAULT 'pending',
+    status ENUM('pending','picking','completed','partial_completed','cancelled') DEFAULT 'pending',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     started_at DATETIME,
     completed_at DATETIME,
@@ -148,6 +148,16 @@ CREATE TABLE IF NOT EXISTS pick_wave_items (
     FOREIGN KEY (outbound_item_id) REFERENCES outbound_items(id),
     FOREIGN KEY (sku_id) REFERENCES skus(id),
     FOREIGN KEY (location_id) REFERENCES warehouse_areas(id)
+);
+
+CREATE TABLE IF NOT EXISTS pick_wave_item_allocations (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    wave_item_id INT NOT NULL,
+    outbound_item_id INT NOT NULL,
+    allocated_qty INT DEFAULT 0,
+    picked_qty INT DEFAULT 0,
+    FOREIGN KEY (wave_item_id) REFERENCES pick_wave_items(id),
+    FOREIGN KEY (outbound_item_id) REFERENCES outbound_items(id)
 );
 
 CREATE TABLE IF NOT EXISTS inventory_checks (
