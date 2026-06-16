@@ -193,6 +193,7 @@ class PickWaveItemAllocation(Base):
     outbound_item_id = Column(Integer, ForeignKey("outbound_items.id"), nullable=False)
     allocated_qty = Column(Integer, default=0)
     picked_qty = Column(Integer, default=0)
+    resolved = Column(Boolean, default=False)
     wave_item = relationship("PickWaveItem", back_populates="allocations")
     outbound_item = relationship("OutboundItem")
 

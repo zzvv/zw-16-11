@@ -15,7 +15,6 @@
       </div>
     </el-row>
 
-    <!-- 缺货明细列表 -->
     <el-card v-if="activeTab === 'shortage'">
       <el-table :data="shortageItems" border v-loading="shortageLoading" row-key="outbound_item_id">
         <el-table-column prop="wave_no" label="波次号" width="140" />
@@ -41,7 +40,6 @@
       <el-empty v-if="shortageItems.length === 0 && !shortageLoading" description="暂无缺货明细" />
     </el-card>
 
-    <!-- 补拣波次确认弹窗 -->
     <el-dialog v-model="replenishDialog" title="生成补拣波次" width="400px">
       <el-form label-width="100px">
         <el-form-item label="SKU商品">
@@ -62,14 +60,13 @@
       </template>
     </el-dialog>
 
-    <!-- 库位调拨弹窗 -->
     <el-dialog v-model="transferDialog" title="库位调拨" width="500px">
       <el-form label-width="100px">
         <el-form-item label="SKU商品">
           <span>{{ currentItem?.sku_name }}</span>
         </el-form-item>
         <el-form-item label="调拨数量">
-          <el-input-number v-model="transferQty" :min="1" :max="currentItem?.shortage_qty || 0" />
+          <el-input-number v-model="transferQty" :min="1" :max="currentItem?.shortage_qty || 1" />
         </el-form-item>
         <el-form-item label="源库位">
           <el-select v-model="fromLocationId" placeholder="请选择源库位" style="width: 100%">
@@ -130,12 +127,11 @@ function openReplenish(row) {
 
 async function doReplenish() {
   try {
-    const waveItemIds = [...new Set(shortageItems.value.map(item => item.wave_item_id))]
     await request.post('/picking/exception/replenish-wave', {
-      wave_item_ids: waveItemIds,
+      wave_item_ids: [currentItem.value.wave_item_id],
       picker_id: pickerId.value
     })
-    ElMessage.success('补拣波次已生成')
+    ElMessage.success('补拣波次已生成，请前往波次拣货页面操作')
     replenishDialog.value = false
     loadShortage()
   } catch (e) {
@@ -147,7 +143,6 @@ async function openTransfer(row) {
   currentItem.value = row
   transferQty.value = row.shortage_qty
   fromLocationId.value = null
-  // 查询该SKU在其他库位的可用库存
   try {
     const invs = await request.get('/inventory', {
       params: { sku_id: row.sku_id }
@@ -161,6 +156,10 @@ async function openTransfer(row) {
       }))
   } catch (e) {
     console.error('加载库存失败', e)
+  }
+  if (availableLocations.value.length === 0) {
+    ElMessage.warning('该SKU没有其他库位有可用库存，无法调拨')
+    return
   }
   transferDialog.value = true
 }
@@ -179,7 +178,7 @@ async function doTransfer() {
       qty: transferQty.value,
       batch_no: currentItem.value.batch_no
     })
-    ElMessage.success('调拨完成')
+    ElMessage.success('调拨完成，缺口已满足')
     transferDialog.value = false
     loadShortage()
   } catch (e) {

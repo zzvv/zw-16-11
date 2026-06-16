@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS pick_wave_item_allocations (
     outbound_item_id INT NOT NULL,
     allocated_qty INT DEFAULT 0,
     picked_qty INT DEFAULT 0,
+    resolved BOOLEAN DEFAULT FALSE,
     FOREIGN KEY (wave_item_id) REFERENCES pick_wave_items(id),
     FOREIGN KEY (outbound_item_id) REFERENCES outbound_items(id)
 );

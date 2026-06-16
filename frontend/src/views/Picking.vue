@@ -5,6 +5,7 @@
         <el-option label="待拣货" value="pending" />
         <el-option label="拣货中" value="picking" />
         <el-option label="已完成" value="completed" />
+        <el-option label="部分完成" value="partial_completed" />
       </el-select>
       <el-button type="primary" @click="createDialog = true" :icon="Plus">生成波次</el-button>
     </el-row>

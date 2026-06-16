@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 from typing import List, Optional
 from datetime import datetime
 from app.core.database import get_db
@@ -24,12 +25,36 @@ def gen_wave_no(db: Session) -> str:
     return f"BC{now.strftime('%Y%m%d')}{str(count + 1).zfill(4)}"
 
 def get_outbound_item_allocated_qty(db: Session, outbound_item_id: int) -> int:
-    """获取出库单明细已被分配到波次的总数量"""
-    from sqlalchemy import func
     result = db.query(func.sum(PickWaveItemAllocation.allocated_qty)).filter(
         PickWaveItemAllocation.outbound_item_id == outbound_item_id
     ).scalar()
     return result or 0
+
+def refresh_outbound_order_status(db: Session, order: OutboundOrder):
+    all_picked = all(oi.status in ["picked", "shipped"] for oi in order.items)
+    any_partial = any(oi.status == "partial_picked" for oi in order.items)
+    any_unfinished = any(oi.status in ["pending", "partial_picked"] for oi in order.items)
+    if all_picked:
+        order.status = "picked"
+    elif any_partial or any_unfinished:
+        order.status = "partial_picked"
+
+def refresh_wave_status(db: Session, wave: PickWave):
+    all_items = db.query(PickWaveItem).filter(PickWaveItem.wave_id == wave.id).all()
+    all_done = all(it.status in ["picked", "shortage", "replenished"] for it in all_items)
+    has_gap = any(it.pick_qty > it.picked_qty for it in all_items)
+
+    if all_done:
+        wave.completed_at = datetime.now()
+        wave.status = "completed" if not has_gap else "partial_completed"
+
+        updated_orders = set()
+        for item in wave.items:
+            for alloc in item.allocations:
+                ob_item = alloc.outbound_item
+                if ob_item and ob_item.order and ob_item.order.id not in updated_orders:
+                    updated_orders.add(ob_item.order.id)
+                    refresh_outbound_order_status(db, ob_item.order)
 
 @router.get("", response_model=List[PickWaveOut])
 def list_waves(
@@ -60,18 +85,14 @@ def create_wave(data: PickWaveCreate, db: Session = Depends(get_db), current_use
     db.add(wave)
     db.commit()
 
-    # 按 SKU+库位+批次 聚合并计算可分配数量
     sku_location_items = {}
     for order in orders:
         for item in order.items:
-            if item.status == "picked" or item.status == "shipped":
+            if item.status in ("picked", "shipped"):
                 continue
-            # 没有分配库位的明细不能加入波次
             if not item.location_id:
                 continue
-            # 已分配数量
             allocated_qty = get_outbound_item_allocated_qty(db, item.id)
-            # 剩余可分配数量
             remaining_qty = item.expected_qty - allocated_qty
             if remaining_qty <= 0:
                 continue
@@ -96,28 +117,21 @@ def create_wave(data: PickWaveCreate, db: Session = Depends(get_db), current_use
         db.commit()
         raise HTTPException(status_code=400, detail="没有可分配的拣货明细")
 
-    # 检查并补充锁定库存
     for key, info in sku_location_items.items():
         sku_id, location_id, batch_no = key
         if not location_id:
             continue
-
         inv = db.query(Inventory).filter(
             Inventory.sku_id == sku_id,
             Inventory.location_id == location_id,
             (Inventory.batch_no == batch_no) if batch_no else True,
         ).first()
-
-        if inv:
-            # 计算这个库位/批次上所有出库单明细的剩余未拣总量
-            total_needed = info["total_qty"]
-            # 如果锁定库存不足，尝试从可用库存补充锁定
-            if inv.locked_qty < total_needed and inv.available_qty > 0:
-                need_lock = total_needed - inv.locked_qty
-                can_lock = min(need_lock, inv.available_qty)
-                if can_lock > 0:
-                    inv.available_qty -= can_lock
-                    inv.locked_qty += can_lock
+        if inv and inv.locked_qty < info["total_qty"] and inv.available_qty > 0:
+            need_lock = info["total_qty"] - inv.locked_qty
+            can_lock = min(need_lock, inv.available_qty)
+            if can_lock > 0:
+                inv.available_qty -= can_lock
+                inv.locked_qty += can_lock
 
     total_qty = 0
     seq = 0
@@ -125,7 +139,6 @@ def create_wave(data: PickWaveCreate, db: Session = Depends(get_db), current_use
     for key in sorted_keys:
         info = sku_location_items[key]
         seq += 1
-        # 第一个出库单明细作为主关联（兼容旧逻辑）
         first_ob_item = info["outbound_items"][0]
         pwi = PickWaveItem(
             wave_id=wave.id,
@@ -139,7 +152,6 @@ def create_wave(data: PickWaveCreate, db: Session = Depends(get_db), current_use
         db.add(pwi)
         db.flush()
 
-        # 创建分配记录
         for ob_item in info["outbound_items"]:
             alloc = PickWaveItemAllocation(
                 wave_item_id=pwi.id,
@@ -202,7 +214,6 @@ def confirm_pick(wave_id: int, items: List[PickConfirm], db: Session = Depends(g
         pwi.picked_qty = picked_qty
         pwi.status = "picked" if picked_qty > 0 else "shortage"
 
-        # 从锁定库存扣减已拣数量，释放缺货部分的锁定库存
         if pwi.location_id and pwi.sku_id:
             invs = db.query(Inventory).filter(
                 Inventory.sku_id == pwi.sku_id,
@@ -210,7 +221,6 @@ def confirm_pick(wave_id: int, items: List[PickConfirm], db: Session = Depends(g
                 Inventory.locked_qty > 0,
             ).order_by(Inventory.expiry_date.asc().nullslast()).all()
 
-            # 扣减已拣部分（从锁定库存扣减）
             remaining_pick = picked_qty
             for inv in invs:
                 if remaining_pick <= 0:
@@ -220,10 +230,8 @@ def confirm_pick(wave_id: int, items: List[PickConfirm], db: Session = Depends(g
                 inv.locked_qty -= deduct
                 inv.quantity -= deduct
                 remaining_pick -= deduct
-
-                # 记录库存流水
                 if deduct > 0:
-                    log = StockLog(
+                    db.add(StockLog(
                         sku_id=pwi.sku_id,
                         location_id=inv.location_id,
                         batch_no=inv.batch_no,
@@ -233,10 +241,8 @@ def confirm_pick(wave_id: int, items: List[PickConfirm], db: Session = Depends(g
                         biz_type="picking",
                         biz_no=wave.wave_no,
                         operator_id=current_user.id,
-                    )
-                    db.add(log)
+                    ))
 
-            # 释放缺货部分的锁定库存（转回可用）
             if shortage_qty > 0:
                 remaining_release = shortage_qty
                 for inv in invs:
@@ -247,7 +253,6 @@ def confirm_pick(wave_id: int, items: List[PickConfirm], db: Session = Depends(g
                     inv.available_qty += release
                     remaining_release -= release
 
-        # 按分配比例更新各个出库单明细
         allocations = db.query(PickWaveItemAllocation).filter(
             PickWaveItemAllocation.wave_item_id == pwi.id
         ).all()
@@ -258,7 +263,6 @@ def confirm_pick(wave_id: int, items: List[PickConfirm], db: Session = Depends(g
 
             for i, alloc in enumerate(allocations):
                 if i == len(allocations) - 1:
-                    # 最后一个分配剩余的所有，避免小数误差
                     alloc_picked = remaining_pick_alloc
                 else:
                     alloc_picked = int(picked_qty * alloc.allocated_qty / total_allocated)
@@ -266,67 +270,34 @@ def confirm_pick(wave_id: int, items: List[PickConfirm], db: Session = Depends(g
 
                 alloc.picked_qty = alloc_picked
 
-                # 更新出库单明细
                 ob_item = db.query(OutboundItem).filter(
                     OutboundItem.id == alloc.outbound_item_id
                 ).first()
                 if ob_item:
-                    # 计算该出库单明细总共已拣数量（所有波次）
-                    from sqlalchemy import func
                     total_picked = db.query(func.sum(PickWaveItemAllocation.picked_qty)).filter(
                         PickWaveItemAllocation.outbound_item_id == alloc.outbound_item_id
                     ).scalar() or 0
-
                     ob_item.actual_qty = total_picked
-
                     if total_picked >= ob_item.expected_qty:
                         ob_item.status = "picked"
                     elif total_picked > 0:
                         ob_item.status = "partial_picked"
-                    # 如果 total_picked == 0，保持原状态
 
-    # 检查波次完成情况
     all_items = db.query(PickWaveItem).filter(PickWaveItem.wave_id == wave_id).all()
     all_picked = all(item.status in ["picked", "shortage"] for item in all_items)
     has_any_shortage = any(item.pick_qty > item.picked_qty for item in all_items)
 
     if all_picked:
         wave.completed_at = datetime.now()
-        if has_any_shortage:
-            wave.status = "partial_completed"
-        else:
-            wave.status = "completed"
+        wave.status = "partial_completed" if has_any_shortage else "completed"
 
-        # 更新出库单状态
         updated_orders = set()
         for item in wave.items:
             for alloc in item.allocations:
                 ob_item = alloc.outbound_item
-                if ob_item and ob_item.order:
-                    order_id = ob_item.order.id
-                    if order_id in updated_orders:
-                        continue
-                    updated_orders.add(order_id)
-
-                    order = ob_item.order
-                    # 检查该出库单所有明细的状态
-                    all_items_picked = all(
-                        oi.status in ["picked", "shipped"]
-                        for oi in order.items
-                    )
-                    any_partial = any(
-                        oi.status == "partial_picked"
-                        for oi in order.items
-                    )
-                    any_shortage = any(
-                        oi.status in ["pending", "partial_picked"]
-                        for oi in order.items
-                    )
-
-                    if all_items_picked:
-                        order.status = "picked"
-                    elif any_partial or any_shortage:
-                        order.status = "partial_picked"
+                if ob_item and ob_item.order and ob_item.order.id not in updated_orders:
+                    updated_orders.add(ob_item.order.id)
+                    refresh_outbound_order_status(db, ob_item.order)
 
     db.commit()
     return {
@@ -336,137 +307,168 @@ def confirm_pick(wave_id: int, items: List[PickConfirm], db: Session = Depends(g
         "wave_status": wave.status
     }
 
-# ============= 异常处理台相关接口 =============
+# ============= 异常处理台 =============
 
 @router.get("/exception/shortage", response_model=List[ShortageItemOut])
 def list_shortage_items(
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user)
 ):
-    """查询所有缺货的波次明细"""
     shortage_items = []
-
-    # 查询所有部分完成的波次中的缺货明细
-    wave_items = db.query(PickWaveItem).filter(
-        PickWaveItem.picked_qty < PickWaveItem.pick_qty,
-        PickWaveItem.status.in_(["picked", "shortage"])
+    allocs = db.query(PickWaveItemAllocation).filter(
+        PickWaveItemAllocation.allocated_qty > PickWaveItemAllocation.picked_qty,
+        PickWaveItemAllocation.resolved == False,
     ).all()
 
-    for pwi in wave_items:
+    for alloc in allocs:
+        pwi = alloc.wave_item
+        if not pwi:
+            continue
         wave = pwi.wave
-        if not wave or wave.status not in ["partial_completed"]:
+        if not wave or wave.status != "partial_completed":
             continue
 
-        shortage_qty = pwi.pick_qty - pwi.picked_qty
-        if shortage_qty <= 0:
+        ob_item = alloc.outbound_item
+        if not ob_item:
+            continue
+        order = ob_item.order
+        sku = pwi.sku
+        location = pwi.location
+        alloc_shortage = alloc.allocated_qty - alloc.picked_qty
+        if alloc_shortage <= 0:
             continue
 
-        # 查询该波次明细对应的出库单明细分配
-        allocations = db.query(PickWaveItemAllocation).filter(
-            PickWaveItemAllocation.wave_item_id == pwi.id
-        ).all()
-
-        for alloc in allocations:
-            ob_item = alloc.outbound_item
-            if not ob_item:
-                continue
-
-            order = ob_item.order
-            sku = pwi.sku
-            location = pwi.location
-
-            alloc_shortage = alloc.allocated_qty - alloc.picked_qty
-            if alloc_shortage <= 0:
-                continue
-
-            shortage_items.append({
-                "wave_item_id": pwi.id,
-                "wave_no": wave.wave_no,
-                "outbound_order_no": order.order_no if order else "",
-                "outbound_item_id": ob_item.id,
-                "sku_id": pwi.sku_id,
-                "sku_name": sku.name if sku else "",
-                "sku_code": sku.code if sku else "",
-                "location_id": pwi.location_id,
-                "location_name": location.name if location else "",
-                "batch_no": pwi.batch_no,
-                "expected_qty": alloc.allocated_qty,
-                "picked_qty": alloc.picked_qty,
-                "shortage_qty": alloc_shortage,
-            })
+        shortage_items.append({
+            "wave_item_id": pwi.id,
+            "wave_no": wave.wave_no,
+            "outbound_order_no": order.order_no if order else "",
+            "outbound_item_id": ob_item.id,
+            "sku_id": pwi.sku_id,
+            "sku_name": sku.name if sku else "",
+            "sku_code": sku.code if sku else "",
+            "location_id": pwi.location_id,
+            "location_name": location.name if location else "",
+            "batch_no": pwi.batch_no,
+            "expected_qty": alloc.allocated_qty,
+            "picked_qty": alloc.picked_qty,
+            "shortage_qty": alloc_shortage,
+        })
 
     return shortage_items
 
 @router.post("/exception/replenish-wave")
 def create_replenish_wave(data: ReplenishWaveCreate, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    """针对缺货明细重新生成补拣波次"""
-    # 找出所有涉及的出库单明细
-    outbound_item_ids = set()
-    for wave_item_id in data.wave_item_ids:
-        allocs = db.query(PickWaveItemAllocation).filter(
-            PickWaveItemAllocation.wave_item_id == wave_item_id
-        ).all()
-        for alloc in allocs:
-            if alloc.allocated_qty > alloc.picked_qty:
-                outbound_item_ids.add(alloc.outbound_item_id)
-
-    if not outbound_item_ids:
-        raise HTTPException(status_code=400, detail="没有需要补拣的明细")
-
-    # 找出这些明细所属的出库单
-    outbound_order_ids = set()
-    for ob_item_id in outbound_item_ids:
-        ob_item = db.query(OutboundItem).filter(OutboundItem.id == ob_item_id).first()
-        if ob_item:
-            outbound_order_ids.add(ob_item.outbound_id)
-
-    # 创建新波次
-    wave_create = PickWaveCreate(
-        outbound_order_ids=list(outbound_order_ids),
-        picker_id=data.picker_id
+    wave = PickWave(
+        wave_no=gen_wave_no(db),
+        picker_id=data.picker_id,
+        total_orders=0,
+        status="pending",
     )
-    new_wave = create_wave(wave_create, db, current_user)
+    db.add(wave)
+    db.commit()
 
-    return {"message": "补拣波次已生成", "wave_id": new_wave.id, "wave_no": new_wave.wave_no}
+    involved_order_ids = set()
+    seq = 0
+    total_qty = 0
+    total_skus = 0
+
+    for wave_item_id in data.wave_item_ids:
+        pwi = db.query(PickWaveItem).filter(PickWaveItem.id == wave_item_id).first()
+        if not pwi:
+            continue
+
+        shortage_allocs = db.query(PickWaveItemAllocation).filter(
+            PickWaveItemAllocation.wave_item_id == wave_item_id,
+            PickWaveItemAllocation.allocated_qty > PickWaveItemAllocation.picked_qty,
+            PickWaveItemAllocation.resolved == False,
+        ).all()
+
+        if not shortage_allocs:
+            continue
+
+        gap_qty = sum(a.allocated_qty - a.picked_qty for a in shortage_allocs)
+        if gap_qty <= 0:
+            continue
+
+        seq += 1
+        total_skus += 1
+        total_qty += gap_qty
+
+        if pwi.location_id and pwi.sku_id:
+            invs = db.query(Inventory).filter(
+                Inventory.sku_id == pwi.sku_id,
+                Inventory.location_id == pwi.location_id,
+                Inventory.available_qty > 0,
+            ).order_by(Inventory.expiry_date.asc().nullslast()).all()
+            need_lock = gap_qty
+            for inv in invs:
+                if need_lock <= 0:
+                    break
+                can_lock = min(need_lock, inv.available_qty)
+                inv.available_qty -= can_lock
+                inv.locked_qty += can_lock
+                need_lock -= can_lock
+
+        rep_pwi = PickWaveItem(
+            wave_id=wave.id,
+            outbound_item_id=pwi.outbound_item_id,
+            sku_id=pwi.sku_id,
+            location_id=pwi.location_id,
+            batch_no=pwi.batch_no,
+            pick_qty=gap_qty,
+            pick_seq=seq,
+        )
+        db.add(rep_pwi)
+        db.flush()
+
+        for alloc in shortage_allocs:
+            alloc_gap = alloc.allocated_qty - alloc.picked_qty
+            rep_alloc = PickWaveItemAllocation(
+                wave_item_id=rep_pwi.id,
+                outbound_item_id=alloc.outbound_item_id,
+                allocated_qty=alloc_gap,
+            )
+            db.add(rep_alloc)
+            alloc.resolved = True
+
+            ob_item = alloc.outbound_item
+            if ob_item and ob_item.order:
+                involved_order_ids.add(ob_item.order.id)
+
+    if total_qty == 0:
+        db.delete(wave)
+        db.commit()
+        raise HTTPException(status_code=400, detail="没有需要补拣的缺口")
+
+    wave.total_orders = len(involved_order_ids)
+    wave.total_skus = total_skus
+    wave.total_qty = total_qty
+    db.commit()
+    db.refresh(wave)
+
+    return {"message": "补拣波次已生成", "wave_id": wave.id, "wave_no": wave.wave_no}
 
 @router.post("/exception/transfer-alloc")
 def transfer_allocation(data: TransferAllocCreate, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    """从其他库位调拨库存满足缺货，并重新分配锁定"""
-    # 检查源库位是否有足够可用库存
-    src_inv = db.query(Inventory).filter(
-        Inventory.sku_id == data.sku_id,
-        Inventory.location_id == data.from_location_id,
-        (Inventory.batch_no == data.batch_no) if data.batch_no else True,
-        Inventory.available_qty >= data.qty,
-    ).first()
-
-    if not src_inv:
-        # 尝试找同库位同SKU的任意批次
-        src_invs = db.query(Inventory).filter(
-            Inventory.sku_id == data.sku_id,
-            Inventory.location_id == data.from_location_id,
-            Inventory.available_qty > 0,
-        ).all()
-        total_avail = sum(inv.available_qty for inv in src_invs)
-        if total_avail < data.qty:
-            raise HTTPException(status_code=400, detail="源库位可用库存不足")
-
-    # 检查目标库位是否存在
     dest_location = db.query(WarehouseArea).filter(
         WarehouseArea.id == data.to_location_id
     ).first()
     if not dest_location:
         raise HTTPException(status_code=400, detail="目标库位不存在")
 
-    # 从源库位扣减可用库存
-    remaining = data.qty
     src_invs = db.query(Inventory).filter(
         Inventory.sku_id == data.sku_id,
         Inventory.location_id == data.from_location_id,
         Inventory.available_qty > 0,
     ).order_by(Inventory.expiry_date.asc().nullslast()).all()
 
-    transfer_details = []
+    total_avail = sum(inv.available_qty for inv in src_invs)
+    if total_avail < data.qty:
+        raise HTTPException(status_code=400, detail="源库位可用库存不足")
+
+    # 库存操作：源库位扣减可用 -> 目标库位锁定 -> 目标库位扣减锁定（等效直接出库）
+    # 净效果：源库位 available_qty 和 quantity 各减 qty；目标库位不变
+    remaining = data.qty
     for inv in src_invs:
         if remaining <= 0:
             break
@@ -476,7 +478,6 @@ def transfer_allocation(data: TransferAllocCreate, db: Session = Depends(get_db)
         inv.quantity -= transfer_qty
         remaining -= transfer_qty
 
-        # 增加到目标库位（可用+锁定）
         dest_inv = db.query(Inventory).filter(
             Inventory.sku_id == data.sku_id,
             Inventory.location_id == data.to_location_id,
@@ -487,26 +488,11 @@ def transfer_allocation(data: TransferAllocCreate, db: Session = Depends(get_db)
             before_dest = dest_inv.quantity
             dest_inv.quantity += transfer_qty
             dest_inv.locked_qty += transfer_qty
+            dest_inv.quantity -= transfer_qty
+            dest_inv.locked_qty -= transfer_qty
         else:
             before_dest = 0
-            dest_inv = Inventory(
-                sku_id=data.sku_id,
-                location_id=data.to_location_id,
-                batch_no=inv.batch_no,
-                quantity=transfer_qty,
-                available_qty=0,
-                locked_qty=transfer_qty,
-                production_date=inv.production_date,
-                expiry_date=inv.expiry_date,
-            )
-            db.add(dest_inv)
 
-        transfer_details.append({
-            "batch_no": inv.batch_no,
-            "qty": transfer_qty,
-        })
-
-        # 记录库存流水
         db.add(StockLog(
             sku_id=data.sku_id,
             location_id=data.from_location_id,
@@ -515,23 +501,87 @@ def transfer_allocation(data: TransferAllocCreate, db: Session = Depends(get_db)
             before_qty=before_src,
             after_qty=before_src - transfer_qty,
             biz_type="transfer_out",
-            biz_no="",
+            biz_no="shortage-alloc",
             operator_id=current_user.id,
         ))
-        db.add(StockLog(
-            sku_id=data.sku_id,
-            location_id=data.to_location_id,
-            batch_no=inv.batch_no,
-            change_qty=transfer_qty,
-            before_qty=before_dest,
-            after_qty=before_dest + transfer_qty,
-            biz_type="transfer_in",
-            biz_no="",
-            operator_id=current_user.id,
-        ))
+        if dest_inv:
+            db.add(StockLog(
+                sku_id=data.sku_id,
+                location_id=data.to_location_id,
+                batch_no=inv.batch_no,
+                change_qty=-transfer_qty,
+                before_qty=before_dest,
+                after_qty=before_dest - transfer_qty,
+                biz_type="picking",
+                biz_no="transfer-alloc",
+                operator_id=current_user.id,
+            ))
+
+    # 4) 找到对应的缺货分配，标记为已解决，更新出库单明细
+    shortage_allocs = db.query(PickWaveItemAllocation).filter(
+        PickWaveItemAllocation.outbound_item_id == data.outbound_item_id,
+        PickWaveItemAllocation.allocated_qty > PickWaveItemAllocation.picked_qty,
+        PickWaveItemAllocation.resolved == False,
+    ).all()
+
+    remaining_satisfy = data.qty
+    affected_wave_ids = set()
+    for alloc in shortage_allocs:
+        if remaining_satisfy <= 0:
+            break
+        gap = alloc.allocated_qty - alloc.picked_qty
+        satisfy = min(remaining_satisfy, gap)
+        alloc.picked_qty += satisfy
+        alloc.resolved = True
+        remaining_satisfy -= satisfy
+        affected_wave_ids.add(alloc.wave_item.wave_id if alloc.wave_item else None)
+
+        ob_item = db.query(OutboundItem).filter(
+            OutboundItem.id == alloc.outbound_item_id
+        ).first()
+        if ob_item:
+            total_picked = db.query(func.sum(PickWaveItemAllocation.picked_qty)).filter(
+                PickWaveItemAllocation.outbound_item_id == alloc.outbound_item_id
+            ).scalar() or 0
+            ob_item.actual_qty = total_picked
+            if total_picked >= ob_item.expected_qty:
+                ob_item.status = "picked"
+            elif total_picked > 0:
+                ob_item.status = "partial_picked"
+
+    # 5) 联动更新波次明细和波次状态
+    for wid in affected_wave_ids:
+        if wid is None:
+            continue
+        wave = db.query(PickWave).filter(PickWave.id == wid).first()
+        if not wave:
+            continue
+
+        wave_items = db.query(PickWaveItem).filter(PickWaveItem.wave_id == wid).all()
+        for witem in wave_items:
+            item_allocs = db.query(PickWaveItemAllocation).filter(
+                PickWaveItemAllocation.wave_item_id == witem.id
+            ).all()
+            total_alloc_picked = sum(a.picked_qty for a in item_allocs)
+            all_resolved = all(a.resolved for a in item_allocs if a.allocated_qty > a.picked_qty)
+
+            witem.picked_qty = total_alloc_picked
+            if witem.picked_qty >= witem.pick_qty:
+                witem.status = "picked"
+            elif all_resolved:
+                witem.status = "replenished"
+            elif witem.picked_qty > 0:
+                witem.status = "picked"
+
+        refresh_wave_status(db, wave)
+
+    # 6) 联动更新出库单状态
+    updated_orders = set()
+    for alloc in shortage_allocs:
+        ob_item = alloc.outbound_item
+        if ob_item and ob_item.order and ob_item.order.id not in updated_orders:
+            updated_orders.add(ob_item.order.id)
+            refresh_outbound_order_status(db, ob_item.order)
 
     db.commit()
-    return {
-        "message": "调拨完成，库存已重新锁定",
-        "transfers": transfer_details
-    }
+    return {"message": "调拨完成，缺口已满足，库存和状态已联动更新"}
