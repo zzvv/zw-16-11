@@ -16,7 +16,7 @@
     </el-row>
 
     <el-card v-if="activeTab === 'shortage'">
-      <el-table :data="shortageItems" border v-loading="shortageLoading" row-key="outbound_item_id">
+      <el-table :data="shortageItems" border v-loading="shortageLoading" row-key="allocation_id">
         <el-table-column prop="wave_no" label="波次号" width="140" />
         <el-table-column prop="outbound_order_no" label="出库单号" width="140" />
         <el-table-column prop="sku_code" label="SKU编码" width="120" />
@@ -155,7 +155,7 @@ function openReplenish(row) {
 async function doReplenish() {
   try {
     await request.post('/picking/exception/replenish-wave', {
-      outbound_item_ids: [currentItem.value.outbound_item_id],
+      allocation_ids: [currentItem.value.allocation_id],
       picker_id: pickerId.value
     })
     ElMessage.success(`补拣波次已生成，仅针对 ${currentItem.value.shortage_qty} 件缺口，请前往波次拣货页面操作`)
@@ -198,7 +198,7 @@ async function doTransfer() {
   }
   try {
     const res = await request.post('/picking/exception/transfer-alloc', {
-      outbound_item_id: currentItem.value.outbound_item_id,
+      allocation_id: currentItem.value.allocation_id,
       from_location_id: fromLocationId.value,
       to_location_id: currentItem.value.location_id,
       sku_id: currentItem.value.sku_id,

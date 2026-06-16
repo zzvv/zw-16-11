@@ -337,6 +337,7 @@ class DashboardOut(BaseModel):
 
 # Exception Handling
 class ShortageItemOut(BaseModel):
+    allocation_id: int
     wave_item_id: int
     wave_no: str
     outbound_order_no: str
@@ -352,11 +353,11 @@ class ShortageItemOut(BaseModel):
     shortage_qty: int
 
 class ReplenishWaveCreate(BaseModel):
-    outbound_item_ids: List[int]
+    allocation_ids: List[int]
     picker_id: Optional[int] = None
 
 class TransferAllocCreate(BaseModel):
-    outbound_item_id: int
+    allocation_id: int
     from_location_id: int
     to_location_id: int
     sku_id: int
