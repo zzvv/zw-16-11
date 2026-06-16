@@ -56,6 +56,66 @@ def refresh_wave_status(db: Session, wave: PickWave):
                     updated_orders.add(ob_item.order.id)
                     refresh_outbound_order_status(db, ob_item.order)
 
+def backfill_source_allocation(db: Session, alloc: PickWaveItemAllocation, picked: int, operator_id: int):
+    """补拣波次确认拣货后，回写原始分配的已拣数量并标记是否完全满足"""
+    if not alloc.source_allocation_id:
+        return
+
+    src = db.query(PickWaveItemAllocation).filter(
+        PickWaveItemAllocation.id == alloc.source_allocation_id
+    ).first()
+    if not src:
+        return
+
+    src_gap_before = src.allocated_qty - src.picked_qty
+    if src_gap_before <= 0:
+        return
+
+    satisfy = min(picked, src_gap_before)
+    src.picked_qty += satisfy
+
+    if src.picked_qty >= src.allocated_qty:
+        src.resolved = True
+
+    # 同时更新原始分配所属的波次明细和波次状态
+    affected_wave_item = src.wave_item
+    if affected_wave_item:
+        affected_wave_id = affected_wave_item.wave_id
+        _refresh_wave_item_status_from_allocations(db, affected_wave_item)
+        affected_wave = db.query(PickWave).filter(PickWave.id == affected_wave_id).first()
+        if affected_wave:
+            refresh_wave_status(db, affected_wave)
+
+    # 更新出库单明细
+    ob_item = src.outbound_item
+    if ob_item:
+        total_picked = db.query(func.sum(PickWaveItemAllocation.picked_qty)).filter(
+            PickWaveItemAllocation.outbound_item_id == src.outbound_item_id
+        ).scalar() or 0
+        ob_item.actual_qty = total_picked
+        if total_picked >= ob_item.expected_qty:
+            ob_item.status = "picked"
+        elif total_picked > 0:
+            ob_item.status = "partial_picked"
+        if ob_item.order:
+            refresh_outbound_order_status(db, ob_item.order)
+
+def _refresh_wave_item_status_from_allocations(db: Session, wave_item: PickWaveItem):
+    """根据所有分配的已拣数量重新计算波次明细状态"""
+    allocs = db.query(PickWaveItemAllocation).filter(
+        PickWaveItemAllocation.wave_item_id == wave_item.id
+    ).all()
+    total_picked = sum(a.picked_qty for a in allocs)
+    all_resolved = all(a.resolved for a in allocs if a.allocated_qty > a.picked_qty)
+
+    wave_item.picked_qty = total_picked
+    if wave_item.picked_qty >= wave_item.pick_qty:
+        wave_item.status = "picked"
+    elif all_resolved:
+        wave_item.status = "replenished"
+    elif wave_item.picked_qty > 0:
+        wave_item.status = "picked"
+
 @router.get("", response_model=List[PickWaveOut])
 def list_waves(
     status: Optional[str] = None,
@@ -270,6 +330,11 @@ def confirm_pick(wave_id: int, items: List[PickConfirm], db: Session = Depends(g
 
                 alloc.picked_qty = alloc_picked
 
+                # 如果是补拣波次的分配（有source_allocation_id），回写原始分配
+                if alloc.source_allocation_id:
+                    backfill_source_allocation(db, alloc, alloc_picked, current_user.id)
+
+                # 更新出库单明细（普通波次或补拣波次都需要）
                 ob_item = db.query(OutboundItem).filter(
                     OutboundItem.id == alloc.outbound_item_id
                 ).first()
@@ -372,32 +437,36 @@ def create_replenish_wave(data: ReplenishWaveCreate, db: Session = Depends(get_d
     total_qty = 0
     total_skus = 0
 
-    for wave_item_id in data.wave_item_ids:
-        pwi = db.query(PickWaveItem).filter(PickWaveItem.id == wave_item_id).first()
-        if not pwi:
-            continue
-
-        shortage_allocs = db.query(PickWaveItemAllocation).filter(
-            PickWaveItemAllocation.wave_item_id == wave_item_id,
+    for outbound_item_id in data.outbound_item_ids:
+        # 找到该出库单明细对应的所有未解决缺货分配
+        source_allocs = db.query(PickWaveItemAllocation).filter(
+            PickWaveItemAllocation.outbound_item_id == outbound_item_id,
             PickWaveItemAllocation.allocated_qty > PickWaveItemAllocation.picked_qty,
             PickWaveItemAllocation.resolved == False,
         ).all()
 
-        if not shortage_allocs:
+        if not source_allocs:
             continue
 
-        gap_qty = sum(a.allocated_qty - a.picked_qty for a in shortage_allocs)
+        gap_qty = sum(a.allocated_qty - a.picked_qty for a in source_allocs)
         if gap_qty <= 0:
+            continue
+
+        # 获取波次明细信息（sku、库位、批次）——从第一个分配的波次明细取
+        first_src_alloc = source_allocs[0]
+        src_wave_item = first_src_alloc.wave_item
+        if not src_wave_item:
             continue
 
         seq += 1
         total_skus += 1
         total_qty += gap_qty
 
-        if pwi.location_id and pwi.sku_id:
+        # 重新锁定目标库位的可用库存（之前缺货时已经释放了）
+        if src_wave_item.location_id and src_wave_item.sku_id:
             invs = db.query(Inventory).filter(
-                Inventory.sku_id == pwi.sku_id,
-                Inventory.location_id == pwi.location_id,
+                Inventory.sku_id == src_wave_item.sku_id,
+                Inventory.location_id == src_wave_item.location_id,
                 Inventory.available_qty > 0,
             ).order_by(Inventory.expiry_date.asc().nullslast()).all()
             need_lock = gap_qty
@@ -409,31 +478,36 @@ def create_replenish_wave(data: ReplenishWaveCreate, db: Session = Depends(get_d
                 inv.locked_qty += can_lock
                 need_lock -= can_lock
 
+        # 创建新的波次明细
         rep_pwi = PickWaveItem(
             wave_id=wave.id,
-            outbound_item_id=pwi.outbound_item_id,
-            sku_id=pwi.sku_id,
-            location_id=pwi.location_id,
-            batch_no=pwi.batch_no,
+            outbound_item_id=src_wave_item.outbound_item_id,
+            sku_id=src_wave_item.sku_id,
+            location_id=src_wave_item.location_id,
+            batch_no=src_wave_item.batch_no,
             pick_qty=gap_qty,
             pick_seq=seq,
         )
         db.add(rep_pwi)
         db.flush()
 
-        for alloc in shortage_allocs:
-            alloc_gap = alloc.allocated_qty - alloc.picked_qty
+        # 为每个原始分配创建对应的补拣分配，并记录 source_allocation_id
+        for src_alloc in source_allocs:
+            alloc_gap = src_alloc.allocated_qty - src_alloc.picked_qty
             rep_alloc = PickWaveItemAllocation(
                 wave_item_id=rep_pwi.id,
-                outbound_item_id=alloc.outbound_item_id,
+                outbound_item_id=src_alloc.outbound_item_id,
                 allocated_qty=alloc_gap,
+                source_allocation_id=src_alloc.id,
             )
             db.add(rep_alloc)
-            alloc.resolved = True
 
-            ob_item = alloc.outbound_item
+            ob_item = src_alloc.outbound_item
             if ob_item and ob_item.order:
                 involved_order_ids.add(ob_item.order.id)
+
+        # **重要：不标记原分配为 resolved，要等补拣波次实际确认拣货后再处理**
+        # 如果补拣波次又缺货了，补拣分配本身会产生新的缺货记录
 
     if total_qty == 0:
         db.delete(wave)
@@ -466,8 +540,17 @@ def transfer_allocation(data: TransferAllocCreate, db: Session = Depends(get_db)
     if total_avail < data.qty:
         raise HTTPException(status_code=400, detail="源库位可用库存不足")
 
+    # 找到该出库单明细对应的未解决缺货分配（按波次明细的库位/批次匹配）
+    shortage_allocs = db.query(PickWaveItemAllocation).filter(
+        PickWaveItemAllocation.outbound_item_id == data.outbound_item_id,
+        PickWaveItemAllocation.allocated_qty > PickWaveItemAllocation.picked_qty,
+        PickWaveItemAllocation.resolved == False,
+    ).all()
+
+    if not shortage_allocs:
+        raise HTTPException(status_code=400, detail="没有找到对应的缺货缺口")
+
     # 库存操作：源库位扣减可用 -> 目标库位锁定 -> 目标库位扣减锁定（等效直接出库）
-    # 净效果：源库位 available_qty 和 quantity 各减 qty；目标库位不变
     remaining = data.qty
     for inv in src_invs:
         if remaining <= 0:
@@ -517,25 +600,32 @@ def transfer_allocation(data: TransferAllocCreate, db: Session = Depends(get_db)
                 operator_id=current_user.id,
             ))
 
-    # 4) 找到对应的缺货分配，标记为已解决，更新出库单明细
-    shortage_allocs = db.query(PickWaveItemAllocation).filter(
-        PickWaveItemAllocation.outbound_item_id == data.outbound_item_id,
-        PickWaveItemAllocation.allocated_qty > PickWaveItemAllocation.picked_qty,
-        PickWaveItemAllocation.resolved == False,
-    ).all()
+    # 根据分配比例把调拨量分配到各个有缺口的分配
+    total_gap = sum(a.allocated_qty - a.picked_qty for a in shortage_allocs)
+    remaining_satisfy = min(data.qty, total_gap)
 
-    remaining_satisfy = data.qty
     affected_wave_ids = set()
-    for alloc in shortage_allocs:
+    for i, alloc in enumerate(shortage_allocs):
         if remaining_satisfy <= 0:
             break
+
         gap = alloc.allocated_qty - alloc.picked_qty
-        satisfy = min(remaining_satisfy, gap)
+        if i == len(shortage_allocs) - 1:
+            satisfy = min(remaining_satisfy, gap)
+        else:
+            satisfy = int(min(data.qty, total_gap) * gap / total_gap)
+            satisfy = min(satisfy, gap)
+            remaining_satisfy -= satisfy
+
         alloc.picked_qty += satisfy
-        alloc.resolved = True
-        remaining_satisfy -= satisfy
+
+        # **关键：只有完全满足时才标记 resolved，未满足部分继续待处理**
+        if alloc.picked_qty >= alloc.allocated_qty:
+            alloc.resolved = True
+
         affected_wave_ids.add(alloc.wave_item.wave_id if alloc.wave_item else None)
 
+        # 更新出库单明细
         ob_item = db.query(OutboundItem).filter(
             OutboundItem.id == alloc.outbound_item_id
         ).first()
@@ -549,7 +639,7 @@ def transfer_allocation(data: TransferAllocCreate, db: Session = Depends(get_db)
             elif total_picked > 0:
                 ob_item.status = "partial_picked"
 
-    # 5) 联动更新波次明细和波次状态
+    # 联动更新波次明细和波次状态
     for wid in affected_wave_ids:
         if wid is None:
             continue
@@ -559,23 +649,11 @@ def transfer_allocation(data: TransferAllocCreate, db: Session = Depends(get_db)
 
         wave_items = db.query(PickWaveItem).filter(PickWaveItem.wave_id == wid).all()
         for witem in wave_items:
-            item_allocs = db.query(PickWaveItemAllocation).filter(
-                PickWaveItemAllocation.wave_item_id == witem.id
-            ).all()
-            total_alloc_picked = sum(a.picked_qty for a in item_allocs)
-            all_resolved = all(a.resolved for a in item_allocs if a.allocated_qty > a.picked_qty)
-
-            witem.picked_qty = total_alloc_picked
-            if witem.picked_qty >= witem.pick_qty:
-                witem.status = "picked"
-            elif all_resolved:
-                witem.status = "replenished"
-            elif witem.picked_qty > 0:
-                witem.status = "picked"
+            _refresh_wave_item_status_from_allocations(db, witem)
 
         refresh_wave_status(db, wave)
 
-    # 6) 联动更新出库单状态
+    # 联动更新出库单状态
     updated_orders = set()
     for alloc in shortage_allocs:
         ob_item = alloc.outbound_item
@@ -584,4 +662,11 @@ def transfer_allocation(data: TransferAllocCreate, db: Session = Depends(get_db)
             refresh_outbound_order_status(db, ob_item.order)
 
     db.commit()
-    return {"message": "调拨完成，缺口已满足，库存和状态已联动更新"}
+
+    fully_satisfied = (data.qty >= total_gap)
+    return {
+        "message": "调拨完成" + ("，缺口已全部满足" if fully_satisfied else f"，部分满足 {data.qty}/{total_gap}，剩余缺口继续处理"),
+        "fully_satisfied": fully_satisfied,
+        "satisfied_qty": min(data.qty, total_gap),
+        "remaining_qty": max(0, total_gap - data.qty),
+    }

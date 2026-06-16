@@ -40,13 +40,25 @@
       <el-empty v-if="shortageItems.length === 0 && !shortageLoading" description="暂无缺货明细" />
     </el-card>
 
-    <el-dialog v-model="replenishDialog" title="生成补拣波次" width="400px">
+    <el-dialog v-model="replenishDialog" title="生成补拣波次" width="420px">
+      <el-alert
+        title="补拣说明"
+        type="info"
+        :closable="false"
+        class="mb-3"
+      >
+        <template #default>
+          补拣波次仅针对当前选中行的{{ currentItem?.shortage_qty }}件缺口创建；<br/>
+          补拣完成确认后原缺口才会标记为已满足；<br/>
+          若补拣时再次缺货，新的缺口会继续显示在此处。
+        </template>
+      </el-alert>
       <el-form label-width="100px">
         <el-form-item label="SKU商品">
           <span>{{ currentItem?.sku_name }}</span>
         </el-form-item>
         <el-form-item label="缺货数量">
-          <el-tag type="danger">{{ currentItem?.shortage_qty }}</el-tag>
+          <el-tag type="danger" size="large">{{ currentItem?.shortage_qty }}</el-tag>
         </el-form-item>
         <el-form-item label="指派拣货员">
           <el-select v-model="pickerId" clearable style="width: 100%">
@@ -56,14 +68,29 @@
       </el-form>
       <template #footer>
         <el-button @click="replenishDialog = false">取消</el-button>
-        <el-button type="primary" @click="doReplenish">确认生成</el-button>
+        <el-button type="primary" @click="doReplenish">确认生成补拣波次</el-button>
       </template>
     </el-dialog>
 
     <el-dialog v-model="transferDialog" title="库位调拨" width="500px">
+      <el-alert
+        title="调拨说明"
+        type="info"
+        :closable="false"
+        class="mb-3"
+      >
+        <template #default>
+          调拨后系统自动完成拣货扣减；<br/>
+          若调拨量 ≥ 缺口，该缺口标记为已满足并从列表消失；<br/>
+          若调拨量 &lt; 缺口，已满足部分扣除，剩余缺口继续显示。
+        </template>
+      </el-alert>
       <el-form label-width="100px">
         <el-form-item label="SKU商品">
           <span>{{ currentItem?.sku_name }}</span>
+        </el-form-item>
+        <el-form-item label="缺口数量">
+          <el-tag type="danger" size="large">{{ currentItem?.shortage_qty }}</el-tag>
         </el-form-item>
         <el-form-item label="调拨数量">
           <el-input-number v-model="transferQty" :min="1" :max="currentItem?.shortage_qty || 1" />
@@ -128,10 +155,10 @@ function openReplenish(row) {
 async function doReplenish() {
   try {
     await request.post('/picking/exception/replenish-wave', {
-      wave_item_ids: [currentItem.value.wave_item_id],
+      outbound_item_ids: [currentItem.value.outbound_item_id],
       picker_id: pickerId.value
     })
-    ElMessage.success('补拣波次已生成，请前往波次拣货页面操作')
+    ElMessage.success(`补拣波次已生成，仅针对 ${currentItem.value.shortage_qty} 件缺口，请前往波次拣货页面操作`)
     replenishDialog.value = false
     loadShortage()
   } catch (e) {
@@ -170,7 +197,7 @@ async function doTransfer() {
     return
   }
   try {
-    await request.post('/picking/exception/transfer-alloc', {
+    const res = await request.post('/picking/exception/transfer-alloc', {
       outbound_item_id: currentItem.value.outbound_item_id,
       from_location_id: fromLocationId.value,
       to_location_id: currentItem.value.location_id,
@@ -178,7 +205,13 @@ async function doTransfer() {
       qty: transferQty.value,
       batch_no: currentItem.value.batch_no
     })
-    ElMessage.success('调拨完成，缺口已满足')
+
+    if (res.fully_satisfied) {
+      ElMessage.success(`调拨完成，${res.satisfied_qty} 件缺口已全部满足`)
+    } else {
+      ElMessage.warning(`调拨部分完成：已满足 ${res.satisfied_qty} 件，剩余 ${res.remaining_qty} 件继续待处理`)
+    }
+
     transferDialog.value = false
     loadShortage()
   } catch (e) {
@@ -194,5 +227,6 @@ onMounted(async () => {
 
 <style scoped>
 .mb-4 { margin-bottom: 16px; }
+.mb-3 { margin-bottom: 12px; }
 .w-full { width: 100%; }
 </style>

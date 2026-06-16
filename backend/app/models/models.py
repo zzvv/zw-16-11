@@ -194,8 +194,10 @@ class PickWaveItemAllocation(Base):
     allocated_qty = Column(Integer, default=0)
     picked_qty = Column(Integer, default=0)
     resolved = Column(Boolean, default=False)
+    source_allocation_id = Column(Integer, ForeignKey("pick_wave_item_allocations.id"), nullable=True)
     wave_item = relationship("PickWaveItem", back_populates="allocations")
     outbound_item = relationship("OutboundItem")
+    source_allocation = relationship("PickWaveItemAllocation", remote_side=[id])
 
 class InventoryCheck(Base):
     __tablename__ = "inventory_checks"

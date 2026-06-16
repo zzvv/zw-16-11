@@ -352,7 +352,7 @@ class ShortageItemOut(BaseModel):
     shortage_qty: int
 
 class ReplenishWaveCreate(BaseModel):
-    wave_item_ids: List[int]
+    outbound_item_ids: List[int]
     picker_id: Optional[int] = None
 
 class TransferAllocCreate(BaseModel):
